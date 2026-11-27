@@ -520,7 +520,13 @@ export class DxSocket implements DxSocketType {
         const callback = message.uuid
           ? this.tasks.get(message.uuid)?.callback
           : undefined;
-        callback?.(message.data);
+        // 任务回调不应影响其他订阅者：单个回调抛错只上报 error 事件。
+        try {
+          callback?.(message.data);
+        } catch (error) {
+          this.emit("error", error);
+          this.debug("task callback threw", error);
+        }
         this.emit("data", message);
         break;
       }

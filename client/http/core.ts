@@ -1,8 +1,4 @@
-import {
-  DxHttpError,
-  type DxHttpErrorCode,
-  RequestTimeoutError,
-} from "./types.ts";
+import { DxHttpError, type DxHttpErrorCode } from "./types.ts";
 
 export const DEFAULT_TIMEOUT = 5000;
 export const NO_BODY_METHODS = new Set(["GET", "HEAD"]);
@@ -48,10 +44,11 @@ export function mergeHeaders(
 /**
  * 发起底层请求。
  *
- * - 只负责发送与超时，不判定业务状态；
- * - 非 JSON 的 `BodyInit`（FormData / Blob / ArrayBuffer / URLSearchParams /
- *   ReadableStream）会原样发送，不强制 `Content-Type: application/json`；
- * - 超时抛出 `RequestTimeoutError`。
+ * - 只负责发送，不判定业务状态；
+ * - 传入 `signal` 时直接使用它（不另建内部 controller），这样调用方的超时
+ *   可以覆盖到响应 body 的读取阶段；
+ * - 未传 `signal` 时用 `timeout` 自建超时；
+ * - 非 JSON 的 `BodyInit` 会原样发送，不强制 `Content-Type: application/json`。
  */
 export const CoreRequest = async (
   url: string,
@@ -59,15 +56,19 @@ export const CoreRequest = async (
   body?: unknown,
   headers?: Record<string, string>,
   timeout: number = DEFAULT_TIMEOUT,
+  signal?: AbortSignal,
 ): Promise<Response> => {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const controller = signal ? null : new AbortController();
+  const finalSignal = signal ?? controller!.signal;
+  const timer = controller !== null && timeout > 0
+    ? setTimeout(() => controller.abort(), timeout)
+    : null;
 
   try {
     const requestInit: RequestInit = {
       method,
       headers: { ...(headers ?? {}) },
-      signal: controller.signal,
+      signal: finalSignal,
     };
 
     if (body !== undefined && !NO_BODY_METHODS.has(method.toUpperCase())) {
@@ -91,17 +92,23 @@ export const CoreRequest = async (
 
     return await fetch(url, requestInit);
   } catch (error) {
-    if (isAbortError(error)) {
-      throw new RequestTimeoutError(timeout);
-    }
+    // 取消/超时交给调用方区分，避免把 body 阶段的 abort 误判为 NETWORK。
+    if (isAbortError(error)) throw error;
     throw new DxHttpError(
       error instanceof Error ? error.message : "Network request failed",
       { code: "NETWORK" as DxHttpErrorCode, cause: error },
     );
   } finally {
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
   }
 };
+
+export function isAbortError(error: unknown): boolean {
+  return typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: string }).name === "AbortError";
+}
 
 function encodeBody(body: unknown): {
   body: RequestInit["body"];
@@ -123,11 +130,4 @@ function encodeBody(body: unknown): {
   }
 
   return { body: JSON.stringify(body), isJson: true };
-}
-
-function isAbortError(error: unknown): boolean {
-  return typeof error === "object" &&
-    error !== null &&
-    "name" in error &&
-    (error as { name?: string }).name === "AbortError";
 }

@@ -47,7 +47,19 @@ export function createStorage(backend: StorageBackend): StorageType {
       const val = backend.getItem(key);
       if (!val) return null;
 
-      const parseVal = JSON.parse(val) as ObjType;
+      let parseVal: ObjType;
+      try {
+        parseVal = JSON.parse(val) as ObjType;
+      } catch {
+        // 旧版本 / 其他页面 / 插件写入的脏数据：丢弃，避免整页初始化失败。
+        backend.removeItem(key);
+        return null;
+      }
+
+      if (parseVal === null || typeof parseVal !== "object") {
+        backend.removeItem(key);
+        return null;
+      }
 
       if (parseVal.expired) {
         if (Date.now() - parseVal.time > parseVal.expired) {

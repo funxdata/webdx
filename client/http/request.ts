@@ -4,11 +4,12 @@ import type {
   DxHttpResponse,
   DxHttpType,
 } from "./types.ts";
-import { DxHttpError } from "./types.ts";
+import { DxHttpError, RequestTimeoutError } from "./types.ts";
 import {
   CoreRequest,
   DEFAULT_TIMEOUT,
   hasHeader,
+  isAbortError,
   mergeHeaders,
   setHeader,
 } from "./core.ts";
@@ -81,6 +82,13 @@ export class DxHttp implements DxHttpType {
     config?: DxHttpRequestConfig,
   ): Promise<DxHttpResponse<T>> {
     const headers = this.get_headers(config);
+    const timeoutMs = config?.timeout ?? this.timeout;
+
+    // 超时定时器必须覆盖 body 读取阶段，不能只覆盖 fetch 返回响应头之前。
+    const controller = new AbortController();
+    const timer = timeoutMs > 0
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
 
     try {
       const response = await CoreRequest(
@@ -88,7 +96,8 @@ export class DxHttp implements DxHttpType {
         method,
         body,
         headers,
-        config?.timeout ?? this.timeout,
+        0,
+        controller.signal,
       );
 
       const parsed = await CoreResponse<T>(response);
@@ -108,13 +117,19 @@ export class DxHttp implements DxHttpType {
 
       return parsed;
     } catch (error) {
-      const dxError = error instanceof DxHttpError ? error : new DxHttpError(
-        error instanceof Error ? error.message : "Network request failed",
-        { code: "NETWORK", cause: error },
-      );
+      const dxError = isAbortError(error)
+        ? new RequestTimeoutError(timeoutMs)
+        : error instanceof DxHttpError
+        ? error
+        : new DxHttpError(
+          error instanceof Error ? error.message : "Network request failed",
+          { code: "NETWORK", cause: error },
+        );
 
       this.invokeErrorHook(dxError);
       throw dxError;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
