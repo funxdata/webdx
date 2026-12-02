@@ -8,11 +8,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          # 固定版本，避免 Deno 升级后 fmt/lint 规则变化导致历史文件突然失败。
+          deno-version: v2.9.8
 
       - name: Check formatting
         run: deno fmt --check client src tests

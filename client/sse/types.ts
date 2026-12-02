@@ -8,14 +8,16 @@ import type { FetchEventSourceInit } from "./req.ts";
  * `/sse?lib=sys_info&symbol=post_file_exists&args={"path":"README.md"}`
  */
 export interface SseQuery {
-  /** 动态库名，例如 `sys_info`。 */
-  lib: string;
-  /** 动态库导出的符号 / 方法名，例如 `post_file_exists`。 */
-  symbol: string;
+  /** 动态库名，例如 `sys_info`；省略时使用服务端默认值。 */
+  lib?: string;
+  /** 动态库导出的符号 / 方法名，例如 `post_file_exists`；省略时使用服务端默认值。 */
+  symbol?: string;
   /** 传给符号的参数，对象会被 JSON 序列化。 */
   args?: unknown;
   /** 服务端轮询间隔（毫秒）。 */
   interval_ms?: number;
+  /** 只调用一次（弹窗类接口）：`true` / `1` 编码为 `once=1`。 */
+  once?: boolean | number;
   /** 允许附加任意查询参数。 */
   [key: string]: unknown;
 }

@@ -18,8 +18,8 @@ export function buildSseUrl(baseURL: string, query: SseQuery): string {
   const path = base === "" ? "/sse" : `${base}/sse`;
 
   const params = new URLSearchParams();
-  params.set("lib", query.lib);
-  params.set("symbol", query.symbol);
+  if (query.lib !== undefined) params.set("lib", query.lib);
+  if (query.symbol !== undefined) params.set("symbol", query.symbol);
 
   if (query.args !== undefined) {
     params.set(
@@ -30,8 +30,18 @@ export function buildSseUrl(baseURL: string, query: SseQuery): string {
   if (query.interval_ms !== undefined) {
     params.set("interval_ms", String(query.interval_ms));
   }
+  // 服务端按整数解析 once（atoi），发送 true/false 会被当作 0。
+  if (query.once !== undefined) {
+    params.set("once", query.once === true || query.once === 1 ? "1" : "0");
+  }
 
-  const reserved = new Set(["lib", "symbol", "args", "interval_ms"]);
+  const reserved = new Set([
+    "lib",
+    "symbol",
+    "args",
+    "interval_ms",
+    "once",
+  ]);
   for (const [key, value] of Object.entries(query)) {
     if (reserved.has(key) || value === undefined || value === null) continue;
     params.set(key, typeof value === "string" ? value : JSON.stringify(value));

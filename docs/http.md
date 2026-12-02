@@ -301,22 +301,24 @@ const result = await http.post<{ code: number }>("/database", {
 
 ### 本地 FFI 服务（44944）
 
+cyctron 的 `/<name>` 映射到 `libary/<name>.<ext>`，导出符号为
+`<方法小写>_<FFI-Symbol>`（`FFI-Symbol` 缺省为 `test`）：
+
 ```ts
 const http = new DxHttp({
   baseURL: "http://127.0.0.1:44944",
   timeout: 5000,
-  headers: { "Content-Type": "application/database" },
+  headers: { "Content-Type": "application/json" },
 });
 
 const result = await http.post(
-  "/database",
+  "/libary_demo",
   {
-    path: "./test",
-    table: "users",
-    schema: "id INTEGER PRIMARY KEY, name TEXT",
+    name: "alpha",
+    type: "img",
   },
   {
-    headers: { "FFI-Symbol": "db_create" },
+    headers: { "FFI-Symbol": "test" }, // POST → post_test
   },
 );
 ```

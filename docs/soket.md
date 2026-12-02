@@ -131,7 +131,10 @@ if (result.result?.code !== 200) throw new Error(result.result?.msg);
 
 - 发送 `{ id, cmd: "call", lib, symbol, args, timeout_ms }`；
 - `lib` / `symbol` 不能为空；自动 `ensureConnected()`；
-- 按 `id` 等待响应，默认超时 `10000 ms`；
+- `args` 必须是 JSON 对象或 `null`（cyctron 会拒绝数组、字符串等其它类型）；
+- 按 `id` 等待响应，默认超时 `10000 ms`；服务端 `timeout_ms` 只对排队和
+  总耗时生效，插件开始执行后无法抢占；
+- `code` 由服务端定义：`-6` 表示 worker 忙、`-7` 表示超时；
 - **业务失败（`ok:false`）也 resolve**，调用方检查 `ok` / `code`；
 - 网络断开、发送失败、超时 reject；
 - `close()` / 断线时所有未完成请求以 `Socket closed` reject；
@@ -459,10 +462,12 @@ const socket = new DxSocket("ws://test", {
 
 ## 限制
 
-- `call` 依赖服务端支持 `cmd: "call"`（cyctron ≥ 1.0.8）；旧服务端会返回 unknown command。
+- `call` 依赖服务端支持 `cmd: "call"`（cyctron ≥ 1.0.8）；旧服务端会返回
+  unknown command。
+- cyctron 1.0.21+ 默认只监听 loopback 并校验 token。浏览器 WebSocket 无法
+  自定义请求头，需要把 token 放到 URL：`ws://127.0.0.1:44944/soket?token=...`。
 - 服务端可能在主循环内同步执行 FFI，长调用会延迟同连接的其他命令。
-
-
+- 同一连接的 `call` 由 worker 串行执行；`code: -6` 表示 worker 忙。
 - `bind()` 发送成功即认为 `bound`，不等待服务端 ack；需要确认时监听 `"bind"`
   事件并检查 `status`。
 - 没有离线消息队列：断线期间调用 `send()` 会等待重连，但不会缓存消息。

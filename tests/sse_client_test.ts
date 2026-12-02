@@ -75,6 +75,27 @@ Deno.test("buildSseUrl: interval_ms 与额外参数", () => {
   assertEquals(params.get("token"), "xyz");
 });
 
+Deno.test("buildSseUrl: once 编码为整数 1 / 0", () => {
+  const enabled = new URL(
+    buildSseUrl("http://host", { lib: "a", symbol: "b", once: true }),
+  ).searchParams;
+  assertEquals(enabled.get("once"), "1");
+
+  const disabled = new URL(
+    buildSseUrl("http://host", { lib: "a", symbol: "b", once: false }),
+  ).searchParams;
+  assertEquals(disabled.get("once"), "0");
+});
+
+Deno.test("buildSseUrl: 省略 lib / symbol 时使用服务端默认值", () => {
+  const url = buildSseUrl("http://host", { interval_ms: 200 });
+  const params = new URL(url).searchParams;
+
+  assertEquals(params.has("lib"), false);
+  assertEquals(params.has("symbol"), false);
+  assertEquals(params.get("interval_ms"), "200");
+});
+
 Deno.test("buildSseUrl: 跳过 undefined / null 参数", () => {
   const url = buildSseUrl("http://host", {
     lib: "a",

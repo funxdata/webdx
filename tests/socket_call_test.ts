@@ -1,6 +1,10 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { DxSocket } from "../client/dxsoket.ts";
-import { FakeWebSocket, FakeWebSocketCtor, waitFor } from "./_fake_websocket.ts";
+import {
+  FakeWebSocket,
+  FakeWebSocketCtor,
+  waitFor,
+} from "./_fake_websocket.ts";
 
 function createSocket(): DxSocket {
   FakeWebSocket.reset();

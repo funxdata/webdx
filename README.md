@@ -124,7 +124,7 @@ const http = new DxHttp({
   headers: { "Content-Type": "application/json" },
 });
 
-const res = await http.get<{ code: number; data: unknown }>("/database");
+const res = await http.get<{ code: number; data: unknown }>("/libary_demo");
 
 console.log(res.status); // HTTP 状态码
 console.log(res.msg); // 是否 2xx

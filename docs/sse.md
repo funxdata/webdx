@@ -206,10 +206,11 @@ const sse = new DxSse("http://127.0.0.1:44944", {
 
 ```ts
 interface SseQuery {
-  lib: string; // 动态库，例如 "sys_info"
-  symbol: string; // 符号，例如 "post_file_exists"
+  lib?: string; // 动态库，例如 "sys_info"；省略用服务端默认值
+  symbol?: string; // 符号，例如 "post_file_exists"；省略用服务端默认值
   args?: unknown; // 对象会被 JSON.stringify
-  interval_ms?: number; // 服务端轮询间隔
+  interval_ms?: number; // 服务端轮询间隔（50–5000ms）
+  once?: boolean | number; // 只调用一次；true / 1 编码为 once=1
   [key: string]: unknown;
 }
 ```
@@ -218,6 +219,7 @@ interface SseQuery {
 
 - `baseURL` 末尾的 `/` 去掉，拼接 `/sse`；
 - `args` 是字符串时原样放入，否则 `JSON.stringify`；
+- `once` 按服务端要求编码为整数：`true` / `1` → `"1"`，`false` → `"0"`；
 - 其余参数用 `URLSearchParams` 编码；
 - `undefined` / `null` 参数跳过。
 
