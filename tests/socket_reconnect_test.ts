@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from "@std/assert";
+import { SharedConnection } from "../client/soket/shared.ts";
 import { DxSocket, type SocketConfig } from "../client/dxsoket.ts";
 import {
   delay,
@@ -8,9 +9,13 @@ import {
 } from "./_fake_websocket.ts";
 
 function createSocket(config: Partial<SocketConfig> = {}): DxSocket {
-  return new DxSocket("ws://test/soket", {
+  FakeWebSocket.reset();
+  SharedConnection.reset("ws://test/socket_reconnect");
+  return new DxSocket("ws://test/socket_reconnect", {
     autoConnect: false,
     connectTimeout: 0,
+    // 旧用例不模拟服务端 bind ack；ack 行为由 socket_bind_test.ts 覆盖。
+    bindTimeout: 0,
     reconnectJitter: 0,
     webSocket: FakeWebSocketCtor,
     ...config,

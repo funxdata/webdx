@@ -3,6 +3,39 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.11] - 2026-12-11
+
+### Added
+
+- `DxSocket.call()` 支持 `signal`（`AbortSignal`）与 `disconnectPolicy`
+  （`reject` / `retry` / `notify`）。
+- `SocketConfig.maxPendingCalls`（默认 `1000`）：限制同时未完成的 `call`。
+- `SocketConfig.bindTimeout`（默认 `10000`）：`bind()` 等待服务端 ack，失败时
+  透传 `error` / `message`。
+- 同 URL 的 `DxSocket` 实例共享底层 WebSocket 连接（cyctron 单连接限制），
+  任务表、pending 与事件监听按实例隔离。
+- `DxHttpRequestConfig.signal`：HTTP 请求支持外部取消，取消抛 `AbortError`。
+- `DxSseUrlError`：SSE 参数序列化失败的可识别错误，原始异常保留在 `cause`。
+- 真实 cyctron 集成测试（`tests/cyctron_socket_test.ts`，需 `CYCTRON_URL`）。
+
+### Fixed
+
+- `DxHttp` 的 `params` 在 URL 带 `#fragment` 时拼接错误；query 现在插入
+  fragment 之前。
+- `DxSSE` 空行、仅注释（`: keepalive`）的块不再触发 `onmessage`。
+- `bind()` 在服务端拒绝或超时时正确标记 `bind_failed` 并 reject。
+- 同 URL 的多个 `DxSocket` 实例不再互相覆盖连接。
+
+### Changed
+
+- `timeout: 0` 统一为“不超时”；负数、`NaN`、`Infinity` 抛 `RangeError`
+  （HTTP 与 Socket 一致）。
+- `docs/http.md`、`docs/sse.md`、`docs/soket.md` 与实现对齐。
+
+### Removed
+
+- 清理已完成的 todo 文件（merge、client、demo、testing、docs、decisions）。
+
 ## [1.0.0] - 2026-10-21
 
 首个稳定版本。

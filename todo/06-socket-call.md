@@ -1,7 +1,9 @@
 # TODO 06：`DxSocket.call()` 后续任务
 
-> 状态：**1.1.0 已完成并发布到 JSR**（`@funxdata/webdx@1.1.0`）。
-> 关联：`docs/soket.md`、`tests/socket_call_test.ts`、cyctron `todo/socket-call.md`。
+> 状态：**1.1.10 已发布**；WC-02 / WC-04 / WC-05 / WC-06 已于 2026-12-11 完成。
+> 剩余：WC-03（batch，依赖服务端）、WC-07（事件测试）、WC-08（示例站）。
+> 关联：`docs/soket.md`、`tests/socket_call_test.ts`、`tests/socket_lifecycle_test.ts`、
+> cyctron `todo/socket-call.md`。
 > 约定：每个功能点都必须有 `Deno.test` 用例；优先使用 `FakeWebSocket`，不依赖网络。
 
 ---
@@ -22,22 +24,22 @@
 
 ## 1. 任务总表
 
-| ID | 功能点 | 优先级 | 主要文件 | 测试 |
-| --- | --- | --- | --- | --- |
-| WC-01 | JSR 1.1.0 验证与依赖切换 | P0 | `deno.json`、`docs/` | `deno info` / `deno check` |
-| WC-02 | `call` 取消（AbortSignal） | P1 | `client/soket/dxsoket.ts` | `tests/socket_call_cancel_test.ts` |
-| WC-03 | `batch` 批量调用 | P2 | `client/soket/dxsoket.ts` | `tests/socket_batch_test.ts` |
-| WC-04 | 重连后的 pending 策略 | P1 | `client/soket/dxsoket.ts` | `tests/socket_call_reconnect_test.ts` |
-| WC-05 | pending / id 冲突与泄漏防护 | P1 | `client/soket/dxsoket.ts` | `tests/socket_call_pending_test.ts` |
-| WC-06 | 超时边界与参数校验 | P1 | `client/soket/dxsoket.ts` | `tests/socket_call_options_test.ts` |
-| WC-07 | 事件顺序与归一化 | P2 | `client/soket/types.ts` | `tests/socket_call_event_test.ts` |
-| WC-08 | 文档与示例站 | P2 | `docs/soket.md`、`src/` | 手工 |
+| ID | 功能点 | 优先级 | 状态 | 主要文件 | 测试 |
+| --- | --- | --- | --- | --- | --- |
+| WC-01 | JSR 1.1.0 验证与依赖切换 | P0 | ✅ 已发布 1.1.10 | `deno.json`、`docs/` | `deno info` / `deno check` |
+| WC-02 | `call` 取消（AbortSignal） | P1 | ✅ 2026-12-11 | `client/soket/dxsoket.ts` | `tests/socket_call_test.ts` |
+| WC-03 | `batch` 批量调用 | P2 | ⬜ 未实现（依赖服务端） | `client/soket/dxsoket.ts` | `tests/socket_batch_test.ts` |
+| WC-04 | 重连后的 pending 策略 | P1 | ✅ 2026-12-11 | `client/soket/dxsoket.ts` | `tests/socket_call_test.ts` |
+| WC-05 | pending / id 冲突与泄漏防护 | P1 | ✅ 2026-12-11（`maxPendingCalls`） | `client/soket/dxsoket.ts` | `tests/socket_lifecycle_test.ts` |
+| WC-06 | 超时边界与参数校验 | P1 | ✅ 2026-12-11 | `client/soket/dxsoket.ts` | `tests/socket_call_test.ts` |
+| WC-07 | 事件顺序与归一化 | P2 | ⬜ 实现稳定，缺专门测试 | `client/soket/types.ts` | `tests/socket_call_event_test.ts` |
+| WC-08 | 文档与示例站 | P2 | ◐ 文档已更新，示例站未做 | `docs/soket.md`、`src/` | 手工 |
 
 ---
 
 ## 2. 任务详情
 
-### WC-01 JSR 1.1.0 验证与依赖切换（P0）
+### WC-01 JSR 1.1.0 验证与依赖切换（P0）✅
 
 **目标**：确认 1.1.0 在 JSR 可用，并让下游切回包名依赖。
 
@@ -62,7 +64,7 @@ deno doc jsr:@funxdata/webdx@1.1.0/dxsoket
 
 ---
 
-### WC-02 `call` 取消（AbortSignal）（P1）
+### WC-02 `call` 取消（AbortSignal）（P1）✅
 
 **目标**：调用方可以主动取消等待，避免长时间 pending。
 
@@ -112,11 +114,11 @@ batch<T>(calls: Array<{ lib; symbol; args? }>, options?): Promise<CallResult<T>[
 
 ---
 
-### WC-04 重连后的 pending 策略（P1）
+### WC-04 重连后的 pending 策略（P1）✅
 
 **目标**：明确断线时未完成请求的行为，避免悬挂或重复执行。
 
-**现状**：断线直接 reject `"Socket closed"`。
+**实现（2026-12-11）**：默认 `reject`；新增 `disconnectPolicy: "reject" | "retry" | "notify"`。`retry` 重连后按相同 `id` 重发且超时按原截止时间继续；`notify` 触发 `"call-disconnect"` 事件并保留 pending。文档见 `docs/soket.md`。
 
 **可选策略**：
 
@@ -135,15 +137,17 @@ batch<T>(calls: Array<{ lib; symbol; args? }>, options?): Promise<CallResult<T>[
 
 ---
 
-### WC-05 pending / id 冲突与泄漏防护（P1）
+### WC-05 pending / id 冲突与泄漏防护（P1）✅
 
 **目标**：高并发下 id 唯一、pending 不泄漏。
 
-**改动**：
+**实现（2026-12-11）**：
 
-- `id` 使用 `seq + 随机/时间`，避免同毫秒冲突；
-- `pendingCalls` 增加上限（如 256），超出立即 reject；
+- `id` 使用 `call-<seq>-<base36 时间>`；
+- `SocketConfig.maxPendingCalls` 默认 `1000`，`0` 表示不限制；超限立即 reject，并发调用在登记 pending 前二次检查；
 - 每次 resolve/reject 都删除 pending 并清定时器。
+
+测试：`tests/socket_lifecycle_test.ts`（上限、并发、泄漏）。
 
 **测试**：`tests/socket_call_pending_test.ts`
 
@@ -156,17 +160,17 @@ batch<T>(calls: Array<{ lib; symbol; args? }>, options?): Promise<CallResult<T>[
 
 ---
 
-### WC-06 超时边界与参数校验（P1）
+### WC-06 超时边界与参数校验（P1）✅
 
 **目标**：边界值行为明确。
 
-**规则**：
+**实现（2026-12-11）**：`0` 不超时且不发送 `timeout_ms`；负数、`NaN`、`Infinity` 立即抛 `RangeError`；超大值允许。
 
 | `timeoutMs` | 行为 |
 | --- | --- |
 | 未传 | 10000 |
 | `0` | 不设超时（仅依赖断线/服务端） |
-| 负数 | 按 `0` 处理或抛参数错误（建议抛错） |
+| 负数 / `NaN` / `Infinity` | 抛 `RangeError` |
 | 超大 | 允许，但文档提示 |
 
 **测试**：`tests/socket_call_options_test.ts`
@@ -195,7 +199,7 @@ batch<T>(calls: Array<{ lib; symbol; args? }>, options?): Promise<CallResult<T>[
 
 ---
 
-### WC-08 文档与示例站（P2）
+### WC-08 文档与示例站（P2）◐
 
 - `docs/soket.md`：已补 `call`，后续补取消、batch、重连策略；
 - `src/apis/`：示例站增加 call 演示；
@@ -209,13 +213,11 @@ batch<T>(calls: Array<{ lib; symbol; args? }>, options?): Promise<CallResult<T>[
 
 | 文件 | 内容 |
 | --- | --- |
-| `tests/socket_call_test.ts` | 已有：成功/失败/超时/断线/自动连接 |
-| `tests/socket_call_cancel_test.ts` | 新增：AbortSignal |
-| `tests/socket_call_reconnect_test.ts` | 新增：断线与重连 |
-| `tests/socket_call_pending_test.ts` | 新增：并发/上限/泄漏 |
-| `tests/socket_call_options_test.ts` | 新增：参数与超时边界 |
-| `tests/socket_call_event_test.ts` | 新增：事件顺序 |
-| `tests/socket_batch_test.ts` | 新增：batch（依赖服务端） |
+| `tests/socket_call_test.ts` | 成功/失败/超时/断线/自动连接/取消/retry/notify/timeoutMs 校验 |
+| `tests/socket_lifecycle_test.ts` | bind ack、pending 上限（含并发）、多实例共享 |
+| `tests/cyctron_socket_test.ts` | 真实 cyctron 集成（需 `CYCTRON_URL`） |
+| `tests/socket_call_event_test.ts` | 未实现（WC-07 事件顺序） |
+| `tests/socket_batch_test.ts` | 未实现（WC-03 batch，依赖服务端） |
 
 ---
 

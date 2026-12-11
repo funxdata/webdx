@@ -30,6 +30,7 @@ export class DxHttp implements DxHttpType {
     this.method = baseConfig.method;
     this.headers = baseConfig.headers;
     this.timeout = baseConfig.timeout ?? DEFAULT_TIMEOUT;
+    assertTimeout(this.timeout);
   }
 
   private get_headers(config?: DxHttpRequestConfig): Record<string, string> {
@@ -72,7 +73,13 @@ export class DxHttp implements DxHttpType {
     const queryString = query.toString();
     if (!queryString) return url;
 
-    return `${url}${url.includes("?") ? "&" : "?"}${queryString}`;
+    // fragment 必须留在末尾；query 要插到 `#` 之前，否则 `?a=1` 会落到
+    // fragment 里，服务端收不到参数。
+    const hashIndex = url.indexOf("#");
+    const fragment = hashIndex === -1 ? "" : url.slice(hashIndex);
+    const base = hashIndex === -1 ? url : url.slice(0, hashIndex);
+
+    return `${base}${base.includes("?") ? "&" : "?"}${queryString}${fragment}`;
   }
 
   private async request<T>(
@@ -83,11 +90,29 @@ export class DxHttp implements DxHttpType {
   ): Promise<DxHttpResponse<T>> {
     const headers = this.get_headers(config);
     const timeoutMs = config?.timeout ?? this.timeout;
+    assertTimeout(timeoutMs);
 
     // 超时定时器必须覆盖 body 读取阶段，不能只覆盖 fetch 返回响应头之前。
+    // 外部 signal 与超时共用一个 controller：任一触发都会中止请求。
     const controller = new AbortController();
+    const externalSignal = config?.signal;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+
+    let timedOut = false;
     const timer = timeoutMs > 0
-      ? setTimeout(() => controller.abort(), timeoutMs)
+      ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
       : null;
 
     try {
@@ -117,19 +142,24 @@ export class DxHttp implements DxHttpType {
 
       return parsed;
     } catch (error) {
-      const dxError = isAbortError(error)
-        ? new RequestTimeoutError(timeoutMs)
-        : error instanceof DxHttpError
-        ? error
-        : new DxHttpError(
+      let dxError: unknown;
+      if (isAbortError(error)) {
+        // 外部取消保持 AbortError；只有超时定时器触发的 abort 才是超时。
+        dxError = timedOut ? new RequestTimeoutError(timeoutMs) : error;
+      } else if (error instanceof DxHttpError) {
+        dxError = error;
+      } else {
+        dxError = new DxHttpError(
           error instanceof Error ? error.message : "Network request failed",
           { code: "NETWORK", cause: error },
         );
+      }
 
       this.invokeErrorHook(dxError);
       throw dxError;
     } finally {
       if (timer !== null) clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -195,5 +225,20 @@ export class DxHttp implements DxHttpType {
     } catch {
       // 错误回调不应影响请求本身。
     }
+  }
+}
+
+/**
+ * 校验超时参数。
+ *
+ * - `0` 表示不超时（禁用定时器）；
+ * - 其余必须是有限正数；
+ * - 负数、`NaN`、`Infinity` 立即报错，避免静默变成“永不超时”。
+ */
+function assertTimeout(timeout: number): void {
+  if (!Number.isFinite(timeout) || timeout < 0) {
+    throw new RangeError(
+      `timeout must be a finite non-negative number, got ${timeout}; 0 disables the timeout`,
+    );
   }
 }

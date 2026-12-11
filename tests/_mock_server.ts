@@ -4,6 +4,8 @@
  * 覆盖 dxhttp3_test 与 dxhttp_error_test 需要的端点，
  * 使用随机端口，测试结束务必 `await server.shutdown()`。
  */
+import { DxHttp } from "../client/dxhttp.ts";
+
 export interface MockServer {
   server: Deno.HttpServer;
   port: number;
@@ -11,6 +13,11 @@ export interface MockServer {
 }
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 创建指向 mock 服务的 `DxHttp` 客户端。 */
+export function createClient(baseURL: string): DxHttp {
+  return new DxHttp({ baseURL, timeout: 3000 });
+}
 
 export function startMockServer(): MockServer {
   const handler = async (req: Request): Promise<Response> => {

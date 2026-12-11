@@ -48,3 +48,17 @@ export type DxSseOptions =
   & {
     headers?: Record<string, string>;
   };
+
+/**
+ * SSE 参数序列化失败时抛出的错误。
+ *
+ * 典型场景是 `args` 含循环引用或 `BigInt`，`JSON.stringify` 原本会抛原生
+ * `TypeError`，调用方难以区分“参数非法”与“代码 bug”。统一包装成该错误，
+ * 原始异常保留在 `cause` 中。
+ */
+export class DxSseUrlError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "DxSseUrlError";
+  }
+}

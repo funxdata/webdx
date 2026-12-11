@@ -1,4 +1,5 @@
 import type {
+  CallDisconnectPolicy,
   CallOptions,
   CallResult,
   ClientCommand,
@@ -10,11 +11,13 @@ import type {
   TaskCallback,
   TaskStatus,
   WebSocketConstructor,
-  WebSocketLike,
 } from "./types.ts";
 import { normalizeServerMessage } from "./types.ts";
-
-const WS_OPEN = 1;
+import {
+  SharedConnection,
+  type SharedConnectionConfig,
+  type SharedConnectionSubscriber,
+} from "./shared.ts";
 
 const DEFAULT_CONFIG: Required<
   Omit<SocketConfig, "webSocket">
@@ -27,6 +30,8 @@ const DEFAULT_CONFIG: Required<
   autoReconnect: true,
   autoConnect: true,
   connectTimeout: 10000,
+  maxPendingCalls: 1000,
+  bindTimeout: 10000,
   debug: false,
 };
 
@@ -34,6 +39,14 @@ interface TaskEntry {
   lib: string;
   callback?: TaskCallback;
   status: string;
+  /** `bind()` 正在等待服务端 ack。 */
+  bindWaiter?: BindWaiter;
+}
+
+interface BindWaiter {
+  resolve: (status: string) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 interface PendingCall {
@@ -42,6 +55,13 @@ interface PendingCall {
   timer: ReturnType<typeof setTimeout> | null;
   lib: string;
   symbol: string;
+  args: unknown;
+  timeoutMs: number;
+  /** 绝对超时时间；0 表示不超时。 */
+  deadline: number;
+  disconnectPolicy: CallDisconnectPolicy;
+  /** 断线后等待重连重发的标记。 */
+  waitingForReconnect: boolean;
 }
 
 /**
@@ -55,15 +75,17 @@ interface PendingCall {
  *
  * 特性：
  * - 断线自动重连（指数退避 + 抖动），重连后自动重新绑定所有任务；
+ * - 同一 URL 的多个实例共享一条底层 WebSocket（cyctron 只支持单连接），
+ *   任务表与 pending 调用彼此独立；
  * - 同时兼容服务端新旧两种回包格式；
  * - 可注入 WebSocket 实现，便于测试与服务端 / Worker 使用；
  * - 事件订阅：`on("data" | "bind" | "status" | "system" | ...)`。
  */
-export class DxSocket implements DxSocketType {
+export class DxSocket implements DxSocketType, SharedConnectionSubscriber {
   private readonly config: Required<Omit<SocketConfig, "webSocket">>;
   private readonly ctor: WebSocketConstructor;
-  private socket: WebSocketLike | null = null;
-  private currentState: DxSocketState = "idle";
+  private connection: SharedConnection;
+  private released = false;
   private readonly tasks = new Map<string, TaskEntry>();
   private readonly pendingCalls = new Map<string, PendingCall>();
   private callSeq = 0;
@@ -71,17 +93,12 @@ export class DxSocket implements DxSocketType {
     SocketEvent,
     Set<(payload: unknown) => void>
   >();
-  private reconnectAttempts = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private connectTimer: ReturnType<typeof setTimeout> | null = null;
-  private manualClose = false;
-  private connectPromise: Promise<void> | null = null;
-  private connectResolve: (() => void) | null = null;
-  private connectReject: ((err: Error) => void) | null = null;
 
   constructor(readonly url: string, config: SocketConfig = {}) {
     const { webSocket, ...rest } = config;
     this.config = { ...DEFAULT_CONFIG, ...rest };
+    assertMaxPendingCalls(this.config.maxPendingCalls);
+    assertBindTimeout(this.config.bindTimeout);
 
     if (webSocket) {
       this.ctor = webSocket;
@@ -94,6 +111,13 @@ export class DxSocket implements DxSocketType {
       this.ctor = native;
     }
 
+    this.connection = SharedConnection.acquire(
+      this.url,
+      this.connectionConfig(),
+      this.ctor,
+      this,
+    );
+
     if (this.config.autoConnect) {
       // 自动连接失败不应产生未处理的 rejection；错误通过 "error" 事件暴露。
       void this.connect().catch(() => {});
@@ -101,44 +125,41 @@ export class DxSocket implements DxSocketType {
   }
 
   get state(): DxSocketState {
-    return this.currentState;
+    return this.released ? "closed" : this.connection.state;
   }
 
   get isConnected(): boolean {
-    return this.currentState === "open" &&
-      this.socket !== null &&
-      this.socket.readyState === WS_OPEN;
+    return !this.released && this.connection.isConnected;
   }
 
   /** 建立连接；已连接或正在连接时复用同一个 Promise。 */
   async connect(): Promise<void> {
-    if (this.isConnected) return;
-
-    this.manualClose = false;
-
-    // 已经排期重连时，等待既有重连完成，避免创建第二个 socket。
-    if (this.currentState === "reconnecting" && this.reconnectTimer !== null) {
-      await this.waitForOpenOrClosed();
-      if (!this.isConnected) {
-        throw new Error("WebSocket is not connected");
-      }
-      return;
+    if (this.released) {
+      this.released = false;
+      this.connection = SharedConnection.acquire(
+        this.url,
+        this.connectionConfig(),
+        this.ctor,
+        this,
+      );
     }
 
-    if (!this.connectPromise) {
-      this.connectPromise = new Promise<void>((resolve, reject) => {
-        this.connectResolve = resolve;
-        this.connectReject = reject;
-        this.open();
-      });
-    }
+    await this.connection.connect();
 
-    await this.connectPromise;
+    // close() 可能在等待连接期间被调用。
+    if (this.released) throw new Error("Socket closed");
   }
 
   // ============ 公共 API ============
 
-  /** 绑定一个任务。发送成功后任务状态为 `bound`。 */
+  /**
+   * 绑定一个任务，并等待服务端 ack。
+   *
+   * 发送 `{ cmd: "bind", uuid, lib }` 后最多等待 `bindTimeout` 毫秒：
+   * - 收到 `success` / `ok` / `bound`：resolve，状态为 `bound`；
+   * - 收到失败状态或超时：状态为 `bind_failed` 并 reject；
+   * - `bindTimeout: 0`：发送成功即标记 `bound`，不等待 ack（兼容旧行为）。
+   */
   async bind(
     uuid: string,
     lib: string,
@@ -149,15 +170,57 @@ export class DxSocket implements DxSocketType {
 
     await this.ensureConnected();
 
+    // 同一 uuid 的旧 bind 仍在等待 ack 时，先拒绝旧调用。
+    const previous = this.tasks.get(uuid)?.bindWaiter;
+    if (previous) {
+      this.cancelBindWaiter(uuid, previous, "superseded");
+    }
+
     const task: TaskEntry = { lib, callback, status: "binding" };
     this.tasks.set(uuid, task);
 
+    let ackPromise: Promise<void> | null = null;
+
+    if (this.config.bindTimeout > 0) {
+      ackPromise = new Promise<void>((resolve, reject) => {
+        const waiter: BindWaiter = {
+          resolve: () => resolve(),
+          reject,
+          timer: null,
+        };
+        waiter.timer = setTimeout(() => {
+          if (task.bindWaiter !== waiter) return;
+          task.bindWaiter = undefined;
+          task.status = "bind_failed";
+          reject(
+            new Error(
+              `bind ${uuid} timed out after ${this.config.bindTimeout}ms`,
+            ),
+          );
+        }, this.config.bindTimeout);
+        task.bindWaiter = waiter;
+      });
+    }
+
     try {
       this.sendRaw({ cmd: "bind", uuid, lib });
+    } catch (error) {
+      this.clearBindWaiter(uuid, task);
+      task.status = "bind_failed";
+      this.emit("error", error);
+      throw error;
+    }
+
+    if (!ackPromise) {
       task.status = "bound";
       this.emit("bind", { uuid, lib, status: task.status });
+      return;
+    }
+
+    try {
+      await ackPromise;
     } catch (error) {
-      task.status = "bind_failed";
+      // 超时或服务端拒绝：状态已由 waiter / 消息处理更新。
       this.emit("error", error);
       throw error;
     }
@@ -177,7 +240,7 @@ export class DxSocket implements DxSocketType {
    *
    * 发送 `{ id, cmd: "call", lib, symbol, args }`，按 `id` 等待服务端回包。
    * 服务端业务失败（`ok: false`）也会 resolve，调用方检查 `ok` / `code`。
-   * 只有网络断开、发送失败或超时才 reject。
+   * 只有网络断开、发送失败、取消或超时才 reject。
    */
   async call<T = unknown>(
     lib: string,
@@ -188,44 +251,94 @@ export class DxSocket implements DxSocketType {
     if (!lib) throw new Error("call requires a non-empty lib");
     if (!symbol) throw new Error("call requires a non-empty symbol");
 
+    const timeoutMs = options.timeoutMs ?? 10000;
+    assertCallTimeout(timeoutMs);
+    const disconnectPolicy: CallDisconnectPolicy = options.disconnectPolicy ??
+      "reject";
+    assertDisconnectPolicy(disconnectPolicy);
+
+    const limit = this.config.maxPendingCalls;
+    if (limit > 0 && this.pendingCalls.size >= limit) {
+      throw new Error(
+        `Too many pending calls: ${this.pendingCalls.size} pending, limit ${limit}`,
+      );
+    }
+    const signal = options.signal;
+    if (signal?.aborted) {
+      throw createAbortError(`call ${lib}.${symbol} aborted`);
+    }
+
     await this.ensureConnected();
 
+    if (signal?.aborted) {
+      throw createAbortError(`call ${lib}.${symbol} aborted`);
+    }
+
     const id = `call-${++this.callSeq}-${Date.now().toString(36)}`;
-    const timeoutMs = options.timeoutMs ?? 10000;
+    // 超时按绝对截止时间计算：断线重发不会重置计时。
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
 
     return new Promise<CallResult<T>>((resolve, reject) => {
-      const timer = timeoutMs > 0
-        ? setTimeout(() => {
-          this.pendingCalls.delete(id);
-          reject(
-            new Error(
-              `call ${lib}.${symbol} timed out after ${timeoutMs}ms`,
-            ),
-          );
-        }, timeoutMs)
-        : null;
+      // 并发调用时，前面的同步检查可能同时通过；这里在真正登记 pending 前
+      // 再检查一次，保证上限严格生效。
+      if (limit > 0 && this.pendingCalls.size >= limit) {
+        reject(
+          new Error(
+            `Too many pending calls: ${this.pendingCalls.size} pending, limit ${limit}`,
+          ),
+        );
+        return;
+      }
 
-      this.pendingCalls.set(id, {
-        resolve: resolve as (result: CallResult) => void,
-        reject,
-        timer,
+      const settleResolve = (result: CallResult) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result as CallResult<T>);
+      };
+      const settleReject = (error: Error) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(error);
+      };
+
+      const onAbort = () => {
+        const pending = this.pendingCalls.get(id);
+        if (!pending) return;
+        this.pendingCalls.delete(id);
+        if (pending.timer !== null) clearTimeout(pending.timer);
+        settleReject(createAbortError(`call ${lib}.${symbol} aborted`));
+      };
+
+      const pending: PendingCall = {
+        resolve: settleResolve,
+        reject: settleReject,
+        timer: null,
         lib,
         symbol,
-      });
+        args,
+        timeoutMs,
+        deadline,
+        disconnectPolicy,
+        waitingForReconnect: false,
+      };
+
+      if (timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          if (!this.pendingCalls.has(id)) return;
+          this.pendingCalls.delete(id);
+          settleReject(createTimeoutError(lib, symbol, timeoutMs));
+        }, timeoutMs);
+      }
+
+      this.pendingCalls.set(id, pending);
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
-        this.sendRaw({
-          id,
-          cmd: "call",
-          lib,
-          symbol,
-          args,
-          timeout_ms: timeoutMs,
-        });
+        this.sendRaw(buildCallCommand(id, lib, symbol, args, timeoutMs));
       } catch (error) {
         this.pendingCalls.delete(id);
-        if (timer !== null) clearTimeout(timer);
-        reject(error instanceof Error ? error : new Error(String(error)));
+        if (pending.timer !== null) clearTimeout(pending.timer);
+        settleReject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
       }
     });
   }
@@ -246,6 +359,7 @@ export class DxSocket implements DxSocketType {
 
     try {
       this.sendRaw({ cmd: "remove", uuid });
+      this.clearBindWaiter(uuid, task);
       this.tasks.delete(uuid);
       this.emit("remove", { uuid });
     } catch (error) {
@@ -268,25 +382,19 @@ export class DxSocket implements DxSocketType {
     };
   }
 
-  /** 关闭连接，停止自动重连。关闭后再次调用 `connect()` 可复用实例。 */
+  /**
+   * 关闭连接，停止自动重连。
+   *
+   * 同一 URL 还有其他实例时，只把当前实例从共享连接上移除；最后一个实例
+   * 关闭时才会真正关闭底层 WebSocket。关闭后再次调用 `connect()` 可复用实例。
+   */
   close(): void {
-    this.manualClose = true;
-    this.clearReconnectTimer();
-    this.clearConnectTimer();
+    if (this.released) return;
 
-    const socket = this.socket;
-    this.socket = null;
-    if (socket) {
-      try {
-        socket.close(1000, "client closed");
-      } catch {
-        // 忽略关闭时的底层异常。
-      }
-    }
-
-    this.rejectPendingCalls(new Error("Socket closed"));
-    this.setState("closed");
-    this.settleConnect(new Error("Socket closed"));
+    this.released = true;
+    this.rejectPendingCalls(new Error("Socket closed"), true);
+    this.emit("close", { code: 1000, reason: "client closed" });
+    this.connection.release(this);
   }
 
   // ============ 兼容旧 API ============
@@ -329,147 +437,29 @@ export class DxSocket implements DxSocketType {
     return (this.tasks.get(name)?.status as TaskStatus) ?? "unknown";
   }
 
-  // ============ 连接管理 ============
+  // ============ 共享连接回调 ============
 
-  private open(): void {
-    if (this.manualClose) return;
-
-    this.clearConnectTimer();
-    this.setState(
-      this.reconnectAttempts > 0 ? "reconnecting" : "connecting",
-    );
-
-    let socket: WebSocketLike;
-    try {
-      socket = new this.ctor(this.url);
-    } catch (error) {
-      this.handleOpenFailure(error);
-      return;
-    }
-
-    this.socket = socket;
-    socket.onopen = () => this.handleOpen(socket);
-    socket.onmessage = (event) => this.handleMessage(event);
-    socket.onclose = (event) => this.handleClose(socket, event);
-    socket.onerror = (event) => this.emit("error", event);
-
-    if (this.config.connectTimeout > 0) {
-      this.connectTimer = setTimeout(() => {
-        this.connectTimer = null;
-        if (this.socket !== socket || this.currentState === "open") return;
-        this.debug("connect timeout");
-        try {
-          socket.close(4000, "connect timeout");
-        } catch {
-          // 忽略底层异常。
-        }
-        this.handleClose(socket, { code: 4000, reason: "connect timeout" });
-      }, this.config.connectTimeout);
-    }
+  onConnectionState(state: DxSocketState): void {
+    this.emit("state", state);
   }
 
-  private handleOpen(socket: WebSocketLike): void {
-    if (this.socket !== socket || this.manualClose) return;
-
-    this.clearConnectTimer();
-    this.reconnectAttempts = 0;
-    this.setState("open");
-    this.settleConnect();
+  onConnectionOpen(): void {
     this.emit("open", { url: this.url });
     this.rebindAll();
+    this.resendPendingCalls();
   }
 
-  private handleClose(
-    socket: WebSocketLike,
-    event: { code?: number; reason?: string },
-  ): void {
-    if (this.socket !== socket) return;
-
-    this.socket = null;
-    this.clearConnectTimer();
-    this.rejectPendingCalls(new Error("Socket closed"));
+  onConnectionClose(event: { code?: number; reason?: string }): void {
+    this.rejectPendingCalls(new Error("Socket closed"), false);
     this.emit("close", event);
-
-    if (this.manualClose) {
-      this.setState("closed");
-      this.settleConnect(new Error("Socket closed"));
-      return;
-    }
-
-    this.settleConnect(
-      new Error(`Socket closed before open (code ${event.code ?? "unknown"})`),
-    );
-
-    if (this.config.autoReconnect) {
-      this.scheduleReconnect();
-    } else {
-      this.setState("closed");
-    }
   }
 
-  private handleOpenFailure(error: unknown): void {
+  onConnectionError(error: unknown): void {
     this.emit("error", error);
-    this.settleConnect(
-      error instanceof Error ? error : new Error(String(error)),
-    );
-    if (this.config.autoReconnect && !this.manualClose) {
-      this.scheduleReconnect();
-    } else {
-      this.setState("closed");
-    }
   }
 
-  private scheduleReconnect(): void {
-    if (this.manualClose) return;
-
-    if (this.reconnectAttempts >= this.config.maxReconnectAttempts) {
-      const error = new Error(
-        `Max reconnect attempts reached (${this.config.maxReconnectAttempts})`,
-      );
-      this.setState("closed");
-      this.emit("error", error);
-      this.settleConnect(error);
-      return;
-    }
-
-    const delay = this.nextReconnectDelay();
-    this.reconnectAttempts += 1;
-    this.setState("reconnecting");
-    this.debug(
-      `reconnect ${this.reconnectAttempts}/${this.config.maxReconnectAttempts} in ${delay}ms`,
-    );
-
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.open();
-    }, delay);
-  }
-
-  private nextReconnectDelay(): number {
-    const attempt = this.reconnectAttempts;
-    const base = Math.min(
-      this.config.maxReconnectDelay,
-      this.config.reconnectDelay *
-        Math.pow(this.config.reconnectFactor, attempt),
-    );
-    const jitter = this.config.reconnectJitter;
-    const factor = jitter > 0 ? 1 + (Math.random() * 2 - 1) * jitter : 1;
-    return Math.max(0, Math.round(base * factor));
-  }
-
-  /** 重连成功后重新绑定所有仍然存在的任务。 */
-  private rebindAll(): void {
-    for (const [uuid, task] of this.tasks) {
-      if (task.status === "removing" || task.status === "removed") continue;
-      try {
-        this.sendRaw({ cmd: "bind", uuid, lib: task.lib });
-        task.status = "bound";
-        this.emit("bind", { uuid, lib: task.lib, status: task.status });
-      } catch (error) {
-        task.status = "bind_failed";
-        this.emit("error", error);
-      }
-    }
+  onConnectionMessage(data: unknown): void {
+    this.handleMessage({ data });
   }
 
   // ============ 消息处理 ============
@@ -495,7 +485,21 @@ export class DxSocket implements DxSocketType {
         if (message.uuid) {
           const task = this.tasks.get(message.uuid);
           if (task) {
-            task.status = mapRemoteStatus(message.status) ?? "bound";
+            const status = mapRemoteStatus(message.status) ?? "bound";
+            task.status = status;
+
+            const waiter = task.bindWaiter;
+            if (waiter) {
+              task.bindWaiter = undefined;
+              if (waiter.timer !== null) clearTimeout(waiter.timer);
+              if (status === "bind_failed") {
+                waiter.reject(
+                  new Error(bindFailureMessage(message.uuid, message.raw)),
+                );
+              } else {
+                waiter.resolve(status);
+              }
+            }
           }
         }
         this.emit("bind", message);
@@ -565,19 +569,9 @@ export class DxSocket implements DxSocketType {
 
   // ============ 工具方法 ============
 
-  private waitForOpenOrClosed(): Promise<void> {
-    if (this.currentState === "open" || this.currentState === "closed") {
-      return Promise.resolve();
-    }
-
-    return new Promise((resolve) => {
-      const off = this.on("state", (state) => {
-        if (state === "open" || state === "closed") {
-          off();
-          resolve();
-        }
-      });
-    });
+  private connectionConfig(): SharedConnectionConfig {
+    const { autoConnect: _autoConnect, ...connectionConfig } = this.config;
+    return connectionConfig;
   }
 
   private async ensureConnected(): Promise<void> {
@@ -590,37 +584,103 @@ export class DxSocket implements DxSocketType {
   }
 
   private sendRaw(command: ClientCommand): void {
-    if (!this.socket || this.socket.readyState !== WS_OPEN) {
-      throw new Error("WebSocket is not connected");
-    }
-    const payload = JSON.stringify(command);
-    this.debug("send", payload);
-    this.socket.send(payload);
+    this.connection.send(command);
   }
 
-  private rejectPendingCalls(error: Error): void {
+  /** 重连成功后重新绑定所有仍然存在的任务。 */
+  private rebindAll(): void {
+    for (const [uuid, task] of this.tasks) {
+      if (task.status === "removing" || task.status === "removed") continue;
+      try {
+        this.sendRaw({ cmd: "bind", uuid, lib: task.lib });
+        task.status = "bound";
+        this.emit("bind", { uuid, lib: task.lib, status: task.status });
+      } catch (error) {
+        task.status = "bind_failed";
+        this.emit("error", error);
+      }
+    }
+  }
+
+  /**
+   * 重连成功后重发 `disconnectPolicy: "retry"` 的 pending 调用。
+   *
+   * 超时按原截止时间继续，不会因为重连而续期；发送失败则保留等待下一次重连。
+   */
+  private resendPendingCalls(): void {
     for (const [id, pending] of this.pendingCalls) {
+      if (!pending.waitingForReconnect) continue;
+
+      if (pending.deadline > 0 && pending.deadline <= Date.now()) {
+        this.pendingCalls.delete(id);
+        if (pending.timer !== null) clearTimeout(pending.timer);
+        pending.reject(
+          createTimeoutError(pending.lib, pending.symbol, pending.timeoutMs),
+        );
+        continue;
+      }
+
+      try {
+        this.sendRaw(
+          buildCallCommand(
+            id,
+            pending.lib,
+            pending.symbol,
+            pending.args,
+            pending.timeoutMs,
+          ),
+        );
+        pending.waitingForReconnect = false;
+      } catch {
+        // 连接再次不可用：保留标记，等下一次重连。
+      }
+    }
+  }
+
+  private rejectPendingCalls(error: Error, force = false): void {
+    for (const [id, pending] of this.pendingCalls) {
+      if (!force) {
+        if (pending.disconnectPolicy === "retry") {
+          pending.waitingForReconnect = true;
+          continue;
+        }
+        if (pending.disconnectPolicy === "notify") {
+          pending.waitingForReconnect = true;
+          this.emit("call-disconnect", {
+            id,
+            lib: pending.lib,
+            symbol: pending.symbol,
+            error,
+          });
+          continue;
+        }
+      }
+
       if (pending.timer !== null) clearTimeout(pending.timer);
       pending.reject(error);
       this.pendingCalls.delete(id);
     }
   }
 
-  private settleConnect(error?: Error): void {
-    const resolve = this.connectResolve;
-    const reject = this.connectReject;
-    this.connectResolve = null;
-    this.connectReject = null;
-    this.connectPromise = null;
-
-    if (error) reject?.(error);
-    else resolve?.();
+  private clearBindWaiter(uuid: string, task: TaskEntry): void {
+    const waiter = task.bindWaiter;
+    if (!waiter) return;
+    task.bindWaiter = undefined;
+    if (waiter.timer !== null) clearTimeout(waiter.timer);
+    waiter.reject(new Error(`bind ${uuid} cancelled`));
   }
 
-  private setState(state: DxSocketState): void {
-    if (this.currentState === state) return;
-    this.currentState = state;
-    this.emit("state", state);
+  private cancelBindWaiter(
+    uuid: string,
+    waiter: BindWaiter,
+    reason: string,
+  ): void {
+    const task = this.tasks.get(uuid);
+    if (task?.bindWaiter === waiter) {
+      task.bindWaiter = undefined;
+    }
+    if (waiter.timer !== null) clearTimeout(waiter.timer);
+    waiter.reject(new Error(`bind ${uuid} ${reason}`));
   }
 
   private emit(event: SocketEvent, payload: unknown): void {
@@ -632,20 +692,6 @@ export class DxSocket implements DxSocketType {
       } catch (error) {
         this.debug(`listener for "${event}" threw`, error);
       }
-    }
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-  }
-
-  private clearConnectTimer(): void {
-    if (this.connectTimer !== null) {
-      clearTimeout(this.connectTimer);
-      this.connectTimer = null;
     }
   }
 
@@ -662,6 +708,7 @@ function mapRemoteStatus(status?: string): string | undefined {
     case "success":
     case "ok":
     case "bound":
+    case "running":
       return "bound";
     case "failed":
     case "fail":
@@ -670,4 +717,87 @@ function mapRemoteStatus(status?: string): string | undefined {
     default:
       return status;
   }
+}
+
+/** 构造 `call` 命令；`timeoutMs = 0` 时不发送 `timeout_ms`（表示不超时）。 */
+function buildCallCommand(
+  id: string,
+  lib: string,
+  symbol: string,
+  args: unknown,
+  timeoutMs: number,
+): ClientCommand {
+  return timeoutMs > 0
+    ? { id, cmd: "call", lib, symbol, args, timeout_ms: timeoutMs }
+    : { id, cmd: "call", lib, symbol, args };
+}
+
+function assertCallTimeout(timeoutMs: number): void {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError(
+      `timeoutMs must be a finite non-negative number, got ${timeoutMs}; 0 disables the timeout`,
+    );
+  }
+}
+
+function assertDisconnectPolicy(policy: string): void {
+  if (
+    policy !== "reject" && policy !== "retry" && policy !== "notify"
+  ) {
+    throw new RangeError(
+      `disconnectPolicy must be "reject", "retry" or "notify", got ${policy}`,
+    );
+  }
+}
+
+function assertMaxPendingCalls(limit: number): void {
+  if (!Number.isFinite(limit) || limit < 0) {
+    throw new RangeError(
+      `maxPendingCalls must be a finite non-negative number, got ${limit}; 0 disables the limit`,
+    );
+  }
+}
+
+function assertBindTimeout(timeout: number): void {
+  if (!Number.isFinite(timeout) || timeout < 0) {
+    throw new RangeError(
+      `bindTimeout must be a finite non-negative number, got ${timeout}; 0 disables waiting for ack`,
+    );
+  }
+}
+
+/**
+ * 构造 bind 失败错误信息。
+ *
+ * cyctron 1.0.24+ 在失败回包中提供 `error`（机器码）与 `message`（可读说明）；
+ * 旧服务端只有 `status: "failed"`，此时退化为通用信息。
+ */
+function bindFailureMessage(uuid: string, raw: unknown): string {
+  const record = typeof raw === "object" && raw !== null
+    ? raw as Record<string, unknown>
+    : {};
+  const data = typeof record.data === "object" && record.data !== null
+    ? record.data as Record<string, unknown>
+    : record;
+  const code = typeof data.error === "string" ? data.error : undefined;
+  const detail = typeof data.message === "string" ? data.message : undefined;
+
+  if (!code) return `bind ${uuid} failed`;
+  return `bind ${uuid} failed (${code}${detail ? `: ${detail}` : ""})`;
+}
+
+function createAbortError(message: string): Error {
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
+function createTimeoutError(
+  lib: string,
+  symbol: string,
+  timeoutMs: number,
+): Error {
+  return new Error(
+    `call ${lib}.${symbol} timed out after ${timeoutMs}ms`,
+  );
 }

@@ -9,8 +9,16 @@ export type DxHttpRequestConfig = {
   /** 请求头，键名大小写不敏感。 */
   headers?: Record<string, string>;
 
-  /** 超时时间（毫秒），默认 5000。 */
+  /** 超时时间（毫秒），默认 5000；`0` 表示不超时。 */
   timeout?: number;
+
+  /**
+   * 外部取消信号。
+   *
+   * 触发后请求立即中止：超时计时器清除、`fetch` 与响应体读取都停止，
+   * promise 以 `AbortError`（`name === "AbortError"`）reject。
+   */
+  signal?: AbortSignal;
 
   /** 查询参数；`undefined` / `null` 会被跳过。 */
   params?: Record<string, string | number | boolean | null | undefined>;

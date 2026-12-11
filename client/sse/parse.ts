@@ -125,12 +125,16 @@ export function getMessages(
   onMessage?: (msg: EventSourceMessage) => void,
 ): (line: Uint8Array, fieldLength: number) => void {
   let message = newMessage();
+  let hasFields = false;
   const decoder = new TextDecoder();
 
   return function onLine(line: Uint8Array, fieldLength: number): void {
     if (line.length === 0) {
-      onMessage?.(message);
+      // 只有出现过字段的空行才是一条消息；连续空行、只有注释的块不应
+      // 触发 onmessage（调用方不需要再过滤空消息）。
+      if (hasFields) onMessage?.(message);
       message = newMessage();
+      hasFields = false;
       return;
     }
 
@@ -144,15 +148,19 @@ export function getMessages(
 
     switch (field) {
       case "data":
+        hasFields = true;
         message.data = message.data ? `${message.data}\n${value}` : value;
         break;
       case "event":
+        hasFields = true;
         message.event = value;
         break;
       case "id":
+        hasFields = true;
         onId(message.id = value);
         break;
       case "retry": {
+        hasFields = true;
         const retry = parseInt(value, 10);
         if (!isNaN(retry)) {
           onRetry(message.retry = retry);

@@ -223,6 +223,21 @@ interface SseQuery {
 - 其余参数用 `URLSearchParams` 编码；
 - `undefined` / `null` 参数跳过。
 
+如果 `args` 或其他参数无法 JSON 序列化（循环引用、`BigInt`、函数等），
+`buildSseUrl` 会抛出 `DxSseUrlError`，原始异常保留在 `cause` 中：
+
+```ts
+import { DxSseUrlError } from "@funxdata/webdx/dxsse";
+
+try {
+  buildSseUrl("http://127.0.0.1:44944", { args: cyclic });
+} catch (error) {
+  if (error instanceof DxSseUrlError) {
+    console.log(error.cause);
+  }
+}
+```
+
 ```ts
 buildSseUrl("http://127.0.0.1:44944", {
   lib: "sys_info",
@@ -496,5 +511,7 @@ deno test --allow-net tests/sse_parse_test.ts tests/sse_req_test.ts tests/sse_cl
 - 默认 `onopen` 严格校验 `text/event-stream`；服务端类型不规范时需自定义
   `onopen`。
 - `onerror` 返回 `null` 会回退到 `retry:` / 默认值；要停止请抛错。
-- 每条消息都会触发 `onmessage`（包括没有 `data` 的空消息块），调用方需自行过滤。
+- 空行、只有注释（`: keepalive`）的块不会触发 `onmessage`；只有包含至少一个
+  字段（`data` / `event` / `id` / `retry`）的块才算一条消息，调用方不需要再
+  过滤空消息。
 - 没有内置的指数退避；需要时在 `onerror` 中实现。

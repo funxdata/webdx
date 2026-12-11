@@ -148,27 +148,28 @@ if (res.ok) {
 > 由于实现会 `JSON.stringify`，**不要**用它上传
 > `FormData`、`Blob`、`ArrayBuffer`；这些场景请直接使用 `fetch`。
 
-### 超时
+### 超时与取消
 
-`timeout` 通过 `AbortController` 实现。超时后抛出：
+`timeout` 通过 `AbortController` 实现：
+
+- 默认 `5000ms`；
+- `0` 表示**不超时**（不创建定时器）；
+- 负数、`NaN`、`Infinity` 会立即抛 `RangeError`，不会静默变成「永不超时」。
+
+超时抛出 `RequestTimeoutError`（继承 `DxHttpError`），`code` 为 `"TIMEOUT"`，
+`name` 为 `"RequestTimeoutError"`，可以从包入口导入：
 
 ```ts
-class RequestTimeoutError extends Error {
-  name = "RequestTimeoutError";
-  message = "Request timeout after <timeout>ms";
-}
+import { RequestTimeoutError } from "@funxdata/webdx/dxhttp";
 ```
 
-捕获时按名称判断（`RequestTimeoutError` 目前未从包入口导出）：
+单次请求还可以传入外部 `signal`。触发后 `fetch` 和响应体读取都会中止， promise
+以 `AbortError` reject（`name === "AbortError"`），与超时区分：
 
 ```ts
-try {
-  await http.get("/slow");
-} catch (error) {
-  if (error instanceof Error && error.name === "RequestTimeoutError") {
-    // 超时
-  }
-}
+const controller = new AbortController();
+const pending = http.get("/slow", { signal: controller.signal });
+controller.abort(); // pending -> AbortError
 ```
 
 ---
@@ -177,17 +178,17 @@ try {
 
 根据响应头的 `Content-Type` 自动选择解析方式：
 
-| Content-Type                    | 解析为                   |
-| ------------------------------- | ------------------------ |
-| `application/json`              | `response.json()`        |
-| `text/*`、`application/html`    | `response.text()`        |
-| `application/octet-stream`      | `response.arrayBuffer()` |
-| `image/*`、`video/*`、`audio/*` | `response.blob()`        |
-| 缺失或其他                      | 默认 `response.json()`   |
+| Content-Type                    | 解析为                                      |
+| ------------------------------- | ------------------------------------------- |
+| `application/json`              | `JSON.parse(response.text())`，失败回退原文 |
+| `text/*`、`application/html`    | `response.text()`                           |
+| `application/octet-stream`      | `response.arrayBuffer()`                    |
+| `image/*`、`video/*`、`audio/*` | `response.blob()`                           |
+| 缺失或其他                      | 同 `application/json`                       |
 
-如果服务端返回了非 JSON 内容但 `Content-Type` 是
-JSON（常见于错误页），`response.json()` 会抛
-`SyntaxError`；这是底层行为，需要在调用方处理。
+`application/json`（以及缺失/其他类型）会读取文本再 `JSON.parse`。解析失败时
+**回退为原始字符串**，不会抛 `SyntaxError`，这样错误页等非 JSON 响应体仍能通过
+`DxHttpError.data` 拿到。204 / 205 或空 body 的 `data` 为 `null`。
 
 ---
 
@@ -342,7 +343,6 @@ await http.get("/slow", {
 | 对象 body 走 JSON | 普通对象会被 `JSON.stringify`；文件上传请使用 `FormData` 或 `Blob` |
 | `msg` 字段        | 已标记 deprecated，请使用 `ok`                                     |
 | 无自动重试        | 需要重试时在调用方或 `setRequestErrorHook` 外实现                  |
-| 无取消信号        | 单次请求暂不支持外部 `AbortSignal`（仅超时）                       |
 | 无查询数组展开    | `params` 的值会按 `String(value)` 编码                             |
 
 ---

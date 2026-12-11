@@ -391,3 +391,31 @@ Deno.test("parse: 多条消息与自定义事件", () => {
   assertEquals(messages[0].data, '{"status":"success"}');
   assertEquals(messages[1].event, "msg");
 });
+
+Deno.test("parse: 连续空行不产生空消息", () => {
+  const { messages } = collectMessages("data: a\n\n\n\n\n");
+
+  assertEquals(messages.length, 1);
+  assertEquals(messages[0].data, "a");
+});
+
+Deno.test("parse: 只有注释的块不产生消息", () => {
+  const { messages } = collectMessages(": keepalive\n\n: ping\n\n");
+
+  assertEquals(messages, []);
+});
+
+Deno.test("parse: 空 data 字段仍算一条消息", () => {
+  const { messages } = collectMessages("data:\n\n");
+
+  assertEquals(messages.length, 1);
+  assertEquals(messages[0].data, "");
+});
+
+Deno.test("parse: 只有 retry 字段也算一条消息", () => {
+  const { messages, retries } = collectMessages("retry: 2000\n\n");
+
+  assertEquals(retries, [2000]);
+  assertEquals(messages.length, 1);
+  assertEquals(messages[0].retry, 2000);
+});

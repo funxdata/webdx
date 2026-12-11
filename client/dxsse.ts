@@ -11,3 +11,4 @@ export {
   unwrapSseData,
 } from "./sse/client.ts";
 export type { DxSseOptions, SseHandlers, SseQuery } from "./sse/types.ts";
+export { DxSseUrlError } from "./sse/types.ts";

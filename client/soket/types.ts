@@ -58,6 +58,7 @@ export type SocketEvent =
   | "status"
   | "data"
   | "call"
+  | "call-disconnect"
   | "system"
   | "state";
 
@@ -113,10 +114,39 @@ export interface ServerCallMessage {
   [key: string]: unknown;
 }
 
+/** 断线时未完成 `call` 的处理策略。 */
+export type CallDisconnectPolicy =
+  /** 立即 reject（默认）。 */
+  | "reject"
+  /** 保留 pending，重连成功后按原 id 重发；超时计时继续。 */
+  | "retry"
+  /** 保留 pending，触发 `"call-disconnect"` 事件，由调用方决定；超时计时继续。 */
+  | "notify";
+
 /** call 选项。 */
 export interface CallOptions {
-  /** 超时毫秒数，默认 10000。 */
+  /**
+   * 超时毫秒数，默认 10000。
+   *
+   * `0` 表示不超时；负数、`NaN`、`Infinity` 会立即抛 `RangeError`。
+   */
   timeoutMs?: number;
+
+  /**
+   * 外部取消信号。
+   *
+   * 中止时立即从 pending 中移除、清理定时器，并以 `AbortError` reject。
+   */
+  signal?: AbortSignal;
+
+  /**
+   * 断线时未完成调用的处理策略，默认 `"reject"`。
+   *
+   * - `"reject"`：立即以 `Socket closed` reject；
+   * - `"retry"`：重连成功后按原 id 重发（超时计时不重置）；
+   * - `"notify"`：触发 `"call-disconnect"` 事件，pending 保留到超时或响应。
+   */
+  disconnectPolicy?: CallDisconnectPolicy;
 }
 
 /** call 结果。 */
@@ -200,6 +230,14 @@ export interface SocketConfig {
   autoConnect?: boolean;
   /** 连接超时（毫秒），0 表示不限制，默认 10000。 */
   connectTimeout?: number;
+  /** 同时未完成的 `call` 上限，默认 1000；`0` 表示不限制。 */
+  maxPendingCalls?: number;
+  /**
+   * `bind()` 等待服务端 ack 的超时（毫秒），默认 10000。
+   *
+   * `0` 表示不等待 ack，发送成功即标记为 `bound`（兼容旧行为）。
+   */
+  bindTimeout?: number;
   /** 输出调试日志，默认 false。 */
   debug?: boolean;
   /** 自定义 WebSocket 构造器（测试 / 非浏览器运行时）。 */

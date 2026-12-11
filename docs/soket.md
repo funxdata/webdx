@@ -69,11 +69,30 @@ const socket = new DxSocket("ws://127.0.0.1:44944/soket", {
 | `autoReconnect`        | `boolean`              | `true`           | 断线后是否自动重连               |
 | `autoConnect`          | `boolean`              | `true`           | 构造后是否立即连接               |
 | `connectTimeout`       | `number`               | `10000`          | 连接超时（毫秒）；`0` 表示不限制 |
+| `maxPendingCalls`      | `number`               | `1000`           | 同时未完成的 `call` 上限；`0` 表示不限制 |
+| `bindTimeout`          | `number`               | `10000`          | `bind()` 等待服务端 ack 的超时；`0` 表示不等待 |
 | `debug`                | `boolean`              | `false`          | 输出调试日志                     |
 | `webSocket`            | `WebSocketConstructor` | 全局 `WebSocket` | 注入自定义实现                   |
 
 > `autoConnect: true` 时构造即连接。连接失败的 Promise 在内部被捕获，错误通过
 > `"error"` 事件暴露，不会产生未处理的 rejection。
+
+### 多实例共享连接
+
+cyctron 只维护一个全局 WebSocket 连接（后连接会覆盖前一个），因此**同一 URL**
+的多个 `DxSocket` 实例会复用同一条底层连接：
+
+- 只有第一个实例真正创建 WebSocket；后续实例加入同一连接；
+- 每个实例的任务表、pending 调用、事件监听彼此独立；
+- `close()` 只把当前实例从共享连接上移除，最后一个实例关闭时才真正断开；
+- 同一 URL 的实例必须使用相同的 `webSocket` 构造器，否则构造第二个实例时抛错；
+- 连接级配置（重连参数、`connectTimeout` 等）以创建该连接的第一个实例为准。
+
+```ts
+const a = new DxSocket(url);
+const b = new DxSocket(url); // 复用 a 的连接
+await b.connect(); // 不会创建第二个 WebSocket
+```
 
 ---
 
@@ -102,7 +121,14 @@ await socket.bind("task-001", "libsoket_demo", (data) => {
 
 - 发送 `{ cmd: "bind", uuid, lib }`；
 - 未连接时自动 `connect()`；
-- 发送成功即把任务状态置为 `bound`（服务端的 ack 通过 `"bind"` 事件返回）；
+- 默认等待服务端 ack（`bindTimeout`，默认 `10000ms`）：
+  - `success` / `ok` / `bound` / `running` → resolve，状态为 `bound`；
+  - `failed` / `fail` / `error` → reject，状态为 `bind_failed`；cyctron 1.0.24+
+    的失败回包会带上 `error`（如 `missing_process_init`）与 `message`，错误信息
+    会原样包含这两项；
+  - 超时 → reject，状态为 `bind_failed`；
+- `bindTimeout: 0` 表示不等待 ack，发送成功即标记 `bound`（兼容旧行为）；
+- 同一 `uuid` 重复 `bind()` 会拒绝仍在等待 ack 的旧调用（`superseded`）；
 - 发送失败时状态为 `bind_failed`，并抛出错误；
 - `uuid` / `lib` 不能为空。
 
@@ -137,8 +163,36 @@ if (result.result?.code !== 200) throw new Error(result.result?.msg);
 - `code` 由服务端定义：`-6` 表示 worker 忙、`-7` 表示超时；
 - **业务失败（`ok:false`）也 resolve**，调用方检查 `ok` / `code`；
 - 网络断开、发送失败、超时 reject；
-- `close()` / 断线时所有未完成请求以 `Socket closed` reject；
 - 每次响应同时触发 `"call"` 事件。
+
+`options`：
+
+| 选项               | 默认       | 说明                                                              |
+| ------------------ | ---------- | ----------------------------------------------------------------- |
+| `timeoutMs`        | `10000`    | `0` 表示不超时；负数、`NaN`、`Infinity` 立即抛 `RangeError`       |
+| `signal`           | —          | 中止时清理 pending/定时器，并以 `AbortError` reject               |
+| `disconnectPolicy` | `"reject"` | 断线时未完成调用的处理：`reject` / `retry` / `notify`             |
+
+`disconnectPolicy` 语义：
+
+- `"reject"`：断线立即以 `Socket closed` reject（默认，与旧行为一致）；
+- `"retry"`：保留 pending，重连成功后按原 `id` 重发；超时按原截止时间继续，
+  不会因为重连续期；
+- `"notify"`：保留 pending，触发 `"call-disconnect"` 事件
+  （`{ id, lib, symbol, error }`），由调用方决定后续处理；超过 `timeoutMs`
+  仍会 reject。
+
+```ts
+const controller = new AbortController();
+const pending = socket.call("chatllm", "post_chat", { prompt: "hi" }, {
+  timeoutMs: 120000,
+  signal: controller.signal,
+  disconnectPolicy: "retry",
+});
+
+// 页面卸载 / 点击“停止”
+controller.abort(); // pending -> AbortError
+```
 
 ### `requestStatus()`
 
@@ -464,12 +518,18 @@ const socket = new DxSocket("ws://test", {
 
 - `call` 依赖服务端支持 `cmd: "call"`（cyctron ≥ 1.0.8）；旧服务端会返回
   unknown command。
+- `timeoutMs = 0` 表示客户端不超时（不发送 `timeout_ms`），与 `DxHttp` 的
+  `timeout: 0` 语义一致；负数、`NaN`、`Infinity` 直接抛 `RangeError`。
 - cyctron 1.0.21+ 默认只监听 loopback 并校验 token。浏览器 WebSocket 无法
   自定义请求头，需要把 token 放到 URL：`ws://127.0.0.1:44944/soket?token=...`。
 - 服务端可能在主循环内同步执行 FFI，长调用会延迟同连接的其他命令。
 - 同一连接的 `call` 由 worker 串行执行；`code: -6` 表示 worker 忙。
-- `bind()` 发送成功即认为 `bound`，不等待服务端 ack；需要确认时监听 `"bind"`
-  事件并检查 `status`。
+- `bind()` 默认等待服务端 ack（见 `bindTimeout`）；重连后的自动重绑不阻塞，
+  先乐观标记为 `bound`，收到失败 ack 再改为 `bind_failed`。
+- `bindTimeout: 0` 可恢复旧行为：发送成功即认为 `bound`，需要确认时监听
+  `"bind"` 事件。
+- 同一 URL 的多个实例共享一条底层连接（cyctron 单连接限制）；任务表与
+  pending 调用彼此独立，最后一个实例 `close()` 时才真正断开。
 - 没有离线消息队列：断线期间调用 `send()` 会等待重连，但不会缓存消息。
 - `close()` 不清空任务；如果希望彻底丢弃，请重新创建实例。
 - 任务状态是本地视图，可能与服务端短暂不一致，以 `"status"` 回包为准。

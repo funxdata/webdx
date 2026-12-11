@@ -1,5 +1,10 @@
 import { fetchEventSource } from "./req.ts";
-import type { DxSseOptions, SseHandlers, SseQuery } from "./types.ts";
+import {
+  type DxSseOptions,
+  DxSseUrlError,
+  type SseHandlers,
+  type SseQuery,
+} from "./types.ts";
 
 /**
  * 构造数据交换服务的 SSE URL。
@@ -22,10 +27,7 @@ export function buildSseUrl(baseURL: string, query: SseQuery): string {
   if (query.symbol !== undefined) params.set("symbol", query.symbol);
 
   if (query.args !== undefined) {
-    params.set(
-      "args",
-      typeof query.args === "string" ? query.args : JSON.stringify(query.args),
-    );
+    params.set("args", serializeSseValue("args", query.args));
   }
   if (query.interval_ms !== undefined) {
     params.set("interval_ms", String(query.interval_ms));
@@ -44,10 +46,39 @@ export function buildSseUrl(baseURL: string, query: SseQuery): string {
   ]);
   for (const [key, value] of Object.entries(query)) {
     if (reserved.has(key) || value === undefined || value === null) continue;
-    params.set(key, typeof value === "string" ? value : JSON.stringify(value));
+    params.set(key, serializeSseValue(key, value));
   }
 
   return `${path}?${params.toString()}`;
+}
+
+/**
+ * 序列化 SSE 查询参数。
+ *
+ * 字符串原样使用，其余值 JSON 序列化；序列化失败（循环引用、`BigInt`、
+ * 不可序列化的值）统一抛 {@link DxSseUrlError}，而不是原生 `TypeError`。
+ */
+function serializeSseValue(name: string, value: unknown): string {
+  if (typeof value === "string") return value;
+
+  let encoded: string | undefined;
+  try {
+    encoded = JSON.stringify(value);
+  } catch (error) {
+    throw new DxSseUrlError(
+      `Failed to serialize SSE query "${name}" as JSON: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
+  }
+
+  if (encoded === undefined) {
+    throw new DxSseUrlError(
+      `Failed to serialize SSE query "${name}" as JSON: value is not JSON-serializable`,
+    );
+  }
+  return encoded;
 }
 
 /** 尝试把 SSE 的 `data` 字段解析为 JSON，失败时返回原始字符串。 */

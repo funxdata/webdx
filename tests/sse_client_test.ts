@@ -1,7 +1,8 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
   buildSseUrl,
   DxSse,
+  DxSseUrlError,
   EventStreamContentType,
   parseSseData,
   unwrapSseData,
@@ -351,4 +352,44 @@ Deno.test("DxSse: url 方法与环境状态", () => {
   assertEquals(sse.isClosed, false);
   sse.close();
   assertEquals(sse.isClosed, true);
+});
+
+Deno.test("buildSseUrl: 循环引用 args 抛 DxSseUrlError", () => {
+  const args: Record<string, unknown> = { path: "a" };
+  args.self = args;
+
+  assertThrows(
+    () => buildSseUrl("http://host", { lib: "x", symbol: "y", args }),
+    DxSseUrlError,
+    'Failed to serialize SSE query "args"',
+  );
+});
+
+Deno.test("buildSseUrl: 循环引用的额外参数同样包装", () => {
+  const extra: Record<string, unknown> = {};
+  extra.self = extra;
+
+  assertThrows(
+    () =>
+      buildSseUrl("http://host", {
+        lib: "x",
+        symbol: "y",
+        filter: extra,
+      }),
+    DxSseUrlError,
+    'Failed to serialize SSE query "filter"',
+  );
+});
+
+Deno.test("buildSseUrl: BigInt 参数抛 DxSseUrlError 并保留 cause", () => {
+  let caught: unknown;
+  try {
+    buildSseUrl("http://host", { lib: "x", args: { n: 1n } });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert(caught instanceof DxSseUrlError);
+  assertEquals(caught.name, "DxSseUrlError");
+  assert(caught.cause instanceof TypeError);
 });

@@ -139,3 +139,10 @@ config/*
 
 # 文档站构建产物
 assets/webdx_*.js
+
+# dytes 本地测试环境（dytes install 生成，二进制不入库）
+.dytes/
+# dytes 本地安装锁文件，仅用于本机测试环境复现，不随库发布
+dytes.lock
+# Reasonix 会话/任务数据，不提交
+.reasonix/
