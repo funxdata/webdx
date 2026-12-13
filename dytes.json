@@ -1,0 +1,12 @@
+{
+  "author": "funxdata",
+  "dependencies-core": {
+    "cyctron": "1.0.24"
+  },
+  "description": "webdx package",
+  "exports": {},
+  "name": "webdx",
+  "type": "app",
+  "uuid": "ec4f6f45-4ce9-4fe9-96c2-896082053ed0",
+  "version": "0.1.1"
+}
